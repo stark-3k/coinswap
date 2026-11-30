@@ -588,6 +588,16 @@ fn run() -> Result<(), TakerError> {
         );
         return Ok(());
     }
+    // Taker init creates a wallet when the file is missing; a backup must never
+    // do that, or it would replace a good backup with the new wallet's keys.
+    if matches!(args.command, Commands::Backup) {
+        let path = data_dir.join("wallets").join(&wallet_name);
+        if !path.exists() {
+            return Err(TakerError::General(format!(
+                "no wallet at {path:?} to back up"
+            )));
+        }
+    }
     // Static settings live in the file (auto-created with defaults if missing).
     // Read it here, before the backend bakes the proxy address in, so a
     // non-default `socks_port` reaches Tor instead of being silently ignored.

@@ -274,10 +274,27 @@ fn handle_request<M: MakerRpc>(
                     &coins_to_send,
                 )?;
 
-                let txid = lock_debug!(maker.wallet().read())?.send_tx(&tx)?;
+                let sent = lock_debug!(maker.wallet().read())?.send_tx(&tx);
 
+                // An error does not say whether the backend rejected the tx or
+                // only the reply was lost, so sync either way: the cache then
+                // drops the inputs if `tx` reached the mempool, and a later
+                // send or funding cannot pick them for a conflicting spend.
                 log::info!("Sync at:----handle_request----");
-                lock_debug!(maker.wallet().write())?.sync_and_save(maker.shutdown())?;
+                let synced = lock_debug!(maker.wallet().write())?.sync_and_save(maker.shutdown());
+                let txid = match sent {
+                    Ok(txid) => txid,
+                    Err(e) => {
+                        if let Err(sync_err) = synced {
+                            log::warn!(
+                                "Wallet sync after failed send of {} also failed: {sync_err}",
+                                tx.compute_txid()
+                            );
+                        }
+                        return Err(e.into());
+                    }
+                };
+                synced?;
 
                 RpcMsgResp::SendToAddressResp(txid.to_string())
             }

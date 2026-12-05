@@ -745,7 +745,12 @@ impl Blockchain for CoreRPC {
         // transactions that were evicted from the mempool; those must count
         // as unknown so callers rebroadcast them. A live mempool entry is the
         // only proof of "known" here.
-        match self.rpc.get_mempool_entry(txid) {
+        // Read as raw JSON: Core 32 dropped `bip125-replaceable` from the
+        // reply, which the typed result requires, and only existence matters.
+        match self
+            .rpc
+            .call::<Value>("getmempoolentry", &[json!(txid.to_string())])
+        {
             Ok(_) => Ok(false),
             Err(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(ref e))) if e.code == -5 => Ok(true),
             Err(e) => Err(e.into()),
@@ -788,9 +793,23 @@ impl Blockchain for CoreRPC {
         skip: Option<usize>,
         include_watchonly: Option<bool>,
     ) -> Result<Vec<ListTransactionResult>, WalletError> {
-        Ok(self
-            .rpc
-            .list_transactions(label, count, skip, include_watchonly)?)
+        // Core 32 omits `bip125-replaceable` unless started with
+        // `-deprecatedrpc=bip125`, but the typed result requires it. Fill it
+        // in as "unknown", which the type accepts.
+        let args = [
+            json!(label.unwrap_or("*")),
+            json!(count.unwrap_or(10)),
+            json!(skip.unwrap_or(0)),
+            json!(include_watchonly),
+        ];
+        let mut entries: Vec<Value> = self.rpc.call("listtransactions", &args)?;
+        for entry in &mut entries {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.entry("bip125-replaceable")
+                    .or_insert_with(|| json!("unknown"));
+            }
+        }
+        serde_json::from_value(Value::Array(entries)).map_err(|e| CoreRpcError::Json(e).into())
     }
 
     fn script_has_history(&self, script: &Script, network: Network) -> Result<bool, WalletError> {

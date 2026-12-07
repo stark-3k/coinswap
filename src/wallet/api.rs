@@ -2436,6 +2436,17 @@ impl Wallet {
         Ok(unimported)
     }
 
+    /// Whether Core imports none of the wallet's HD descriptors.
+    fn core_wallet_lacks_hd_descriptors(&self) -> Result<bool, WalletError> {
+        let mut total = 0;
+        let mut unimported = 0;
+        for address_type in [AddressType::P2WPKH, AddressType::P2TR] {
+            total += self.get_wallet_descriptors(address_type)?.len();
+            unimported += self.get_unimported_wallet_desc(address_type)?.len();
+        }
+        Ok(total > 0 && unimported == total)
+    }
+
     /// Gets the external index from the wallet.
     pub fn get_external_index(&self) -> &u32 {
         &self.store.external_index
@@ -4909,6 +4920,11 @@ impl Wallet {
             .last_synced_height
             .unwrap_or(0)
             .max(self.store.wallet_birthday.unwrap_or(0));
+        // A Core wallet with none of our HD descriptors was rebuilt (or never
+        // synced) and has no history, so scan from the birthday, not the tip.
+        if self.core_wallet_lacks_hd_descriptors()? {
+            last_synced_height = self.store.wallet_birthday.unwrap_or(0);
+        }
         let node_synced = self.blockchain.get_block_count()?;
 
         // If the chain is shorter than the wallet's last synced height (e.g. node

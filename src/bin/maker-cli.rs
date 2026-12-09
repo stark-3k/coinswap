@@ -88,6 +88,13 @@ enum Commands {
         /// A swap can take two rows. The totals always cover every row.
         #[arg(long, short = 'n')]
         limit: Option<u32>,
+        /// Only count swaps that ended at or after this Unix time. Rows and
+        /// totals both follow the range. Not used with --swap-id.
+        #[arg(long)]
+        since: Option<u64>,
+        /// Only count swaps that ended before this Unix time.
+        #[arg(long)]
+        until: Option<u64>,
     },
     /// Verify the deniability proof for a specific swap.
     VerifyDeniability {
@@ -193,8 +200,22 @@ fn main() -> Result<(), MakerError> {
         Commands::SyncWallet => {
             send_rpc_req(stream, &rpc_cookie, RpcMsgReq::SyncWallet)?;
         }
-        Commands::ListSwaps { swap_id, limit } => {
-            send_rpc_req(stream, &rpc_cookie, RpcMsgReq::ListSwaps { swap_id, limit })?;
+        Commands::ListSwaps {
+            swap_id,
+            limit,
+            since,
+            until,
+        } => {
+            send_rpc_req(
+                stream,
+                &rpc_cookie,
+                RpcMsgReq::ListSwaps {
+                    swap_id,
+                    limit,
+                    since,
+                    until,
+                },
+            )?;
         }
         Commands::VerifyDeniability { swap_id } => {
             send_rpc_req(

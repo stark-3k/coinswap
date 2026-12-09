@@ -10,7 +10,7 @@ use openswap::{
         TakerConfig, TakerInitConfig,
     },
     utill::{parse_proxy_auth, setup_taker_logger, MAX_TX_COUNT, UTXO},
-    wallet::{seed_cli, AddressType, BondHint, CoreRpcConfig, RestoreOptions, Wallet},
+    wallet::{seed_cli, AddressType, BondHint, CoreRpcConfig, RestoreOptions, SwapRange, Wallet},
 };
 use serde_json::{json, to_string_pretty};
 use std::{
@@ -581,7 +581,8 @@ fn run() -> Result<(), TakerError> {
                 &path,
                 password,
                 swap_id.as_deref(),
-                limit.map(|n| n as usize)
+                limit.map(|n| n as usize),
+                SwapRange::default()
             )?
         );
         return Ok(());

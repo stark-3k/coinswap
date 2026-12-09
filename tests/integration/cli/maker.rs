@@ -276,14 +276,14 @@ fn rpc_server(world: &mut World) {
         Req::VerifyDeniability { swap_id: swap_id.clone() } => Resp::VerifyDeniabilityResp(true),
         // An unknown swap id is an error, not `false`.
         Req::VerifyDeniability { swap_id: "no-such-swap".to_string() } => Resp::ServerError(_),
-        Req::ListSwaps { swap_id: None, limit: None } => Resp::SwapList(json)
+        Req::ListSwaps { swap_id: None, limit: None, since: None, until: None } => Resp::SwapList(json)
             if history_has_swap(&json, &swap_id, fee_earned),
-        Req::ListSwaps { swap_id: Some(swap_id.clone()), limit: None } => Resp::SwapList(json)
+        Req::ListSwaps { swap_id: Some(swap_id.clone()), limit: None, since: None, until: None } => Resp::SwapList(json)
             if detail_has_swap(&json, &swap_id, fee_earned),
-        Req::ListSwaps { swap_id: Some("no-such-swap".to_string()), limit: None }
+        Req::ListSwaps { swap_id: Some("no-such-swap".to_string()), limit: None, since: None, until: None }
             => Resp::ServerError(_),
         // A limit of 0 lists no rows, but the totals still count the swap.
-        Req::ListSwaps { swap_id: None, limit: Some(0) } => Resp::SwapList(json)
+        Req::ListSwaps { swap_id: None, limit: Some(0), since: None, until: None } => Resp::SwapList(json)
             if serde_json::from_str::<Value>(&json).is_ok_and(|h| {
                 h["swaps"] == json!([]) && h["omitted"] == 1 && h["totals"]["succeeded"] == 1
             }),

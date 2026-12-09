@@ -33,7 +33,7 @@ use crate::{
         is_unusable_fee_rate, parse_checked_address, read_message, send_message,
         HEART_BEAT_INTERVAL, UTXO,
     },
-    wallet::{infer_address_type, AddressType, Destination, Wallet},
+    wallet::{infer_address_type, AddressType, Destination, SwapRange, Wallet},
 };
 use std::{path::Path, sync::RwLock};
 
@@ -339,10 +339,17 @@ fn handle_request<M: MakerRpc>(
                 Err(e) => RpcMsgResp::ServerError(e.to_string()),
             }
         }
-        RpcMsgReq::ListSwaps { swap_id, limit } => {
-            match lock_debug!(maker.wallet().read())?
-                .swap_list_json(swap_id.as_deref(), limit.map(|n| n as usize))
-            {
+        RpcMsgReq::ListSwaps {
+            swap_id,
+            limit,
+            since,
+            until,
+        } => {
+            match lock_debug!(maker.wallet().read())?.swap_list_json(
+                swap_id.as_deref(),
+                limit.map(|n| n as usize),
+                SwapRange { since, until },
+            ) {
                 Ok(json) => RpcMsgResp::SwapList(json),
                 Err(e) => RpcMsgResp::ServerError(e.to_string()),
             }

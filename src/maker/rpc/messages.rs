@@ -81,6 +81,10 @@ pub enum RpcMsgReq {
         /// Most rows to list, newest first. The default is 100; more than
         /// 10,000 is cut to 10,000.
         limit: Option<u32>,
+        /// Count only swaps that ended at or after this Unix time.
+        since: Option<u64>,
+        /// Count only swaps that ended before this Unix time.
+        until: Option<u64>,
     },
     /// Refuse new swaps and stop the Maker server once the swaps in progress
     /// are done, or after an hour. Acknowledged at once; [`RpcMsgReq::Stop`]

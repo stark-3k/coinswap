@@ -553,6 +553,12 @@ $ ./maker-cli list-swaps
 - A recovery shows as `RecoveryHashlock` or `RecoveryTimelock`, with no amounts.
 - `unreadable_reports` counts reports saved by a newer version that this one cannot read. They are kept, but not listed.
 
+To total the fees of a period, pass Unix times with `--since` (included) and `--until` (not included). Rows and totals both cover only the swaps that ended in that range. Add `--limit 0` to print just the totals. Reports this build can't read have no readable time, so `unreadable_reports` counts them whatever the range:
+
+```bash
+$ ./maker-cli list-swaps --since 1767225600 --until 1769904000 --limit 0
+```
+
 To see the whole report of one swap, pass its id:
 
 ```bash

@@ -144,3 +144,76 @@ fn lists_funding_transactions(world: &mut World) {
 
     info!("Electrum transaction history test completed successfully!");
 }
+
+/// A send to the wallet's own receive address is a recipient the user chose,
+/// so it is listed, with the fee once. The change output stays out.
+#[world_test(
+    backend = ElectrumBackend,
+    makers = 0,
+    takers = [Normal],
+    setup = [
+        fund_taker(UTXO_COUNT, UTXO_VALUE, AddressType::P2WPKH),
+    ],
+)]
+fn lists_send_to_own_receive_address(world: &mut World) {
+    let own = world
+        .taker()
+        .inner()
+        .get_wallet()
+        .write()
+        .unwrap()
+        .get_next_external_address(AddressType::P2WPKH)
+        .unwrap();
+    let txid = world
+        .taker()
+        .inner()
+        .get_wallet()
+        .write()
+        .unwrap()
+        .send_to_address(
+            SEND_AMOUNT.to_sat(),
+            own.to_string(),
+            Some(MIN_RELAY_FEE_RATE),
+            None,
+        )
+        .unwrap();
+    world.mine(1);
+    world.framework().wait_for_electrs_tip();
+    world.taker().sync();
+
+    let txs = world
+        .taker()
+        .inner()
+        .get_wallet()
+        .read()
+        .unwrap()
+        .get_transactions(None, None)
+        .unwrap();
+    let entries: Vec<_> = txs.iter().filter(|t| t.info.txid == txid).collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected the recipient only, with no change entry, got {txs:#?}"
+    );
+    let entry = entries[0];
+    assert_eq!(entry.detail.category, Category::Send, "{entry:#?}");
+    assert_eq!(
+        entry.detail.amount,
+        -SEND_AMOUNT.to_signed().unwrap(),
+        "{entry:#?}"
+    );
+    assert_eq!(
+        entry
+            .detail
+            .address
+            .as_ref()
+            .map(|a| a.clone().assume_checked()),
+        Some(own),
+        "{entry:#?}"
+    );
+    assert!(
+        entry.detail.fee.is_some_and(|f| f.to_sat() < 0),
+        "the miner fee should be listed once, got {:#?}",
+        entry
+    );
+}

@@ -609,6 +609,14 @@ impl std::fmt::Debug for Electrum {
 }
 
 impl Electrum {
+    /// Whether a watched script is wallet change. Only scripts known to sit on
+    /// the external (receive) chain count as a deliberate recipient; anything
+    /// else we watch, such as the internal chain, stays out of the history.
+    fn is_change_script(&self, script: &Script) -> Result<bool, WalletError> {
+        let paths = lock_debug!(self.hd_paths.lock()).map_err(poisoned)?;
+        Ok(paths.get(script).is_none_or(|hd| hd.keychain_idx != 0))
+    }
+
     /// The transaction under `txid`, from the cache when we have fetched it
     /// before. Only a tx that hashes to the txid asked for is returned or kept.
     pub(crate) fn transaction_get_validating(
@@ -1973,22 +1981,26 @@ impl Blockchain for Electrum {
                 (None, None, None)
             };
 
+            let mut fee_pending = fee;
             for (vout, txout) in tx.output.iter().enumerate() {
                 let ours = watched_set.contains(&txout.script_pubkey);
-                let category = if ours {
-                    // Paying ourselves on a send is not a payment to us, and
-                    // Core leaves such outputs out of the history too.
-                    if is_send {
+                let category = if !is_send {
+                    if !ours {
                         continue;
                     }
                     GetTransactionResultDetailCategory::Receive
-                } else if is_send {
-                    GetTransactionResultDetailCategory::Send
                 } else {
-                    continue;
+                    // On a send only our change is left out. An output to any
+                    // other script of ours, like the wallet's own receive
+                    // address, is a recipient the user chose.
+                    if ours && self.is_change_script(&txout.script_pubkey)? {
+                        continue;
+                    }
+                    GetTransactionResultDetailCategory::Send
                 };
+                let is_receive = category == GetTransactionResultDetailCategory::Receive;
                 let value = SignedAmount::from_sat(txout.value.to_sat() as i64);
-                let amount = if ours { value } else { -value };
+                let amount = if is_receive { value } else { -value };
                 out.push(ListTransactionResult {
                     info: WalletTxInfo {
                         confirmations,
@@ -2010,7 +2022,7 @@ impl Blockchain for Electrum {
                         amount,
                         label: None,
                         vout: vout as u32,
-                        fee: if ours { None } else { fee },
+                        fee: fee_pending.take(),
                         abandoned: None,
                     },
                     trusted: None,

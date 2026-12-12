@@ -9109,6 +9109,18 @@ mod mempool_deferral_tests {
                 refused
             );
         }
+
+        // Only a bond with a buried replacement is retired, and only once.
+        assert_eq!(
+            wallet.retire_replaced_refused_bonds(&[0, 13, 15]).unwrap(),
+            vec![13]
+        );
+        assert!(wallet.store.fidelity_bond[13].is_spent);
+        assert!(!wallet.store.fidelity_bond[15].is_spent);
+        assert!(wallet
+            .retire_replaced_refused_bonds(&[0, 13, 15])
+            .unwrap()
+            .is_empty());
     }
 
     /// A replacement pinned to swept coins that cannot fund it is topped up

@@ -1052,24 +1052,7 @@ impl Wallet {
             // No free coin. A bond of ours buried deep enough that spends one
             // of its coins, such as its own replacement, proves it dead. The
             // wallet already trusts its bonds' confirmation heights.
-            let tip = self.blockchain.get_block_count()?;
-            let buried = self.store.fidelity_bond.iter().filter_map(|other| {
-                other
-                    .conf_height
-                    .filter(|height| tip + 1 >= u64::from(*height) + REFUSED_BOND_SPEND_DEPTH)
-                    .map(|height| (other, height))
-            });
-            let replaced = buried
-                .filter_map(|(other, height)| match &other.tx {
-                    Some(other_tx) => Some(other_tx.clone()),
-                    None => self.confirmed_bond_tx(other, height),
-                })
-                .any(|other_tx| {
-                    other_tx
-                        .input
-                        .iter()
-                        .any(|i| inputs.contains(&i.previous_output))
-                });
+            let replaced = self.is_replaced_by_buried_bond(&inputs)?;
             if replaced {
                 continue;
             }
@@ -1144,6 +1127,57 @@ impl Wallet {
             "no new bond can spend a coin of each refused bond {stuck:?}: \
              their coins are locked, reserved for a swap, or split across coin pools"
         )))
+    }
+
+    /// Whether a bond of ours buried `REFUSED_BOND_SPEND_DEPTH` blocks deep
+    /// spends one of `inputs`, the coins of a refused bond: it can never confirm.
+    fn is_replaced_by_buried_bond(&self, inputs: &[OutPoint]) -> Result<bool, WalletError> {
+        let tip = self.blockchain.get_block_count()?;
+        let buried = self.store.fidelity_bond.iter().filter_map(|other| {
+            other
+                .conf_height
+                .filter(|height| tip + 1 >= u64::from(*height) + REFUSED_BOND_SPEND_DEPTH)
+                .map(|height| (other, height))
+        });
+        Ok(buried
+            .filter_map(|(other, height)| match &other.tx {
+                Some(other_tx) => Some(other_tx.clone()),
+                None => self.confirmed_bond_tx(other, height),
+            })
+            .any(|other_tx| {
+                other_tx
+                    .input
+                    .iter()
+                    .any(|i| inputs.contains(&i.previous_output))
+            }))
+    }
+
+    /// Marks the bonds at `refused` spent once a bond of ours that spends one
+    /// of their coins is buried (see [`Self::plan_bond_replacement`]): they can
+    /// never confirm, so renewal stops rebroadcasting them. Returns the
+    /// indices retired.
+    pub fn retire_replaced_refused_bonds(
+        &mut self,
+        refused: &[u32],
+    ) -> Result<Vec<u32>, WalletError> {
+        let mut retired = Vec::new();
+        for bond in self.store.fidelity_bond.iter().filter(|bond| {
+            refused.contains(&bond.bond_index) && !bond.is_spent && bond.conf_height.is_none()
+        }) {
+            let Some(tx) = bond.tx.as_ref() else { continue };
+            let inputs: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+            if self.is_replaced_by_buried_bond(&inputs)? {
+                retired.push(bond.bond_index);
+            }
+        }
+        for index in &retired {
+            log::info!("Refused fidelity bond {index} was replaced by a buried bond; retiring it");
+            self.fidelity_bond_mut(*index)?.is_spent = true;
+        }
+        if !retired.is_empty() {
+            self.save_to_disk()?;
+        }
+        Ok(retired)
     }
 
     /// The transaction of a bond confirmed at `height`, whose stored copy was

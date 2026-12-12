@@ -214,8 +214,9 @@ pub trait Blockchain: Send + Sync + 'static {
     ///
     /// A false answer only means "not proven". Bitcoin Core answers from its
     /// own validated chain. An Electrum server's history is its word alone:
-    /// nothing checks that a listed spend is in a block, so Electrum always
-    /// answers false, the default.
+    /// nothing checks that a listed spend is in a block, so Electrum answers
+    /// only for a coin of a script the wallet watches, whose spend the wallet
+    /// itself must have made. Other backends answer false, the default.
     fn is_spend_buried(
         &self,
         _outpoint: &OutPoint,

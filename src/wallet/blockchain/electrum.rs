@@ -1502,6 +1502,38 @@ impl Blockchain for Electrum {
         Ok(false)
     }
 
+    fn is_spend_buried(
+        &self,
+        outpoint: &OutPoint,
+        script: &Script,
+        depth: u64,
+    ) -> Result<bool, WalletError> {
+        // The server's history is its word alone, so only a coin of our own
+        // scripts counts: spending it takes our keys, which means the wallet
+        // made the spend. Anyone can pay to any other script and spend it.
+        let ours = lock_debug!(self.watched.lock())
+            .map_err(poisoned)?
+            .contains(script);
+        if !ours {
+            return Ok(false);
+        }
+        let tip = self.tip()?.height as u64;
+        for entry in &self.history(script)? {
+            if entry.tx_hash == outpoint.txid || entry.height <= 0 {
+                continue;
+            }
+            let height = entry.height as u64;
+            if tip + 1 < height + depth {
+                continue;
+            }
+            let tx = self.get_raw_transaction(&entry.tx_hash, None)?;
+            if tx.input.iter().any(|i| i.previous_output == *outpoint) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn script_has_history(&self, script: &Script, _network: Network) -> Result<bool, WalletError> {
         // History keeps spent outputs, so an emptied address still answers here
         // while `listunspent` reports nothing.
@@ -2942,6 +2974,44 @@ pub(crate) mod tests {
     /// A transaction paying the test script, made distinct by `n`.
     fn deposit(n: u8) -> Transaction {
         spend_of(OutPoint::new(Txid::from_byte_array([n; 32]), 0))
+    }
+
+    /// A confirmed spend counts as buried only for a coin of a watched script,
+    /// and only once it is deep enough: the server's history is its word alone.
+    #[test]
+    fn is_spend_buried_needs_a_watched_script_and_depth() {
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let coin = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let spend = spend_of(coin);
+        let (spend_txid, hex) = (spend.compute_txid(), serialize_hex(&spend));
+        let server = mock_electrum(move |method, _params| match method {
+            "blockchain.scripthash.subscribe" => Ok(Value::Null),
+            "blockchain.scripthash.get_history" => {
+                Ok(json!([{ "tx_hash": spend_txid, "height": 5 }]))
+            }
+            "blockchain.transaction.get" => Ok(json!(hex)),
+            method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
+        });
+        let backend = Electrum::new(&ElectrumConfig {
+            url: server.url.clone(),
+            max_retries: 1,
+            ..Default::default()
+        })
+        .expect("connect to mock electrum");
+        server.set_tip(10, &block_header(1));
+
+        assert!(
+            !backend.is_spend_buried(&coin, &script, 6).unwrap(),
+            "an unwatched script is the server's word alone"
+        );
+        backend.watch_script(&script, None);
+        assert!(backend.is_spend_buried(&coin, &script, 6).unwrap());
+        assert!(
+            !backend.is_spend_buried(&coin, &script, 7).unwrap(),
+            "tip 10 is only 6 deep over a spend at height 5"
+        );
+        let other = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        assert!(!backend.is_spend_buried(&other, &script, 6).unwrap());
     }
 
     /// A block reorged out must stop being reported at once, even while the

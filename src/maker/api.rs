@@ -1392,6 +1392,29 @@ impl MakerServer {
     /// Returns the indices of the bonds the backend refused, which a new bond
     /// must replace.
     fn finalize_pending_fidelity_bonds(&self, mut live_bond: bool) -> Result<Vec<u32>, MakerError> {
+        // A pending bond whose coins a buried bond spent can never confirm:
+        // retire it instead of rebroadcasting it on every renewal.
+        let unconfirmed: Vec<u32> = lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .store
+            .fidelity_bond
+            .iter()
+            .filter(|b| !b.is_spent && b.conf_height.is_none())
+            .map(|b| b.bond_index)
+            .collect();
+        if !unconfirmed.is_empty() {
+            let retired = lock_debug!(self.wallet.write())
+                .map_err(|_| MakerError::General("Failed to lock wallet"))?
+                .retire_replaced_refused_bonds(&unconfirmed);
+            if let Err(e) = retired {
+                log::warn!(
+                    "[{}] Could not check pending fidelity bonds for replacement: {:?}",
+                    self.config.network_port,
+                    e
+                );
+            }
+        }
+
         // Snapshot the pending bonds once: an unrecoverable bond stays
         // pending in the wallet, so re-finding inside the loop would spin
         // on it forever.

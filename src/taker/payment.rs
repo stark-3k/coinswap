@@ -354,11 +354,10 @@ impl Taker {
             .ok_or_else(|| TakerError::General("Mining fee overflow".to_string()))?;
         let highest = route_hop_amounts(&hops, floor_mining_fee, gross);
         // Every offer was stored on its maker in the loop above.
-        for (i, maker) in self.swap_state()?.makers.iter().enumerate() {
-            if let Some(offer) = maker.offer.as_ref() {
-                Self::validate_offer(offer, i, Amount::from_sat(highest[i]))?;
-            }
-        }
+        Self::validate_hop_max_sizes(
+            self.swap_state()?.makers.iter().map(|m| m.offer.as_ref()),
+            &highest,
+        )?;
 
         // The prepare-entry balance check saw only the receiver amount; the
         // wallet must fund the gross. Fail before any maker is quoted.
@@ -386,6 +385,20 @@ impl Taker {
             settlement_budget: Amount::from_sat(settlement_budget),
             taker_funding_fee_estimate: Amount::from_sat(per_hop_mining_fee),
         });
+        Ok(())
+    }
+
+    /// Check each maker's offer against the most its own hop can be declared
+    /// (`highest[i]`), not the gross: only maker 0 is ever declared the gross.
+    fn validate_hop_max_sizes<'a>(
+        offers: impl IntoIterator<Item = Option<&'a Offer>>,
+        highest: &[u64],
+    ) -> Result<(), TakerError> {
+        for (i, offer) in offers.into_iter().enumerate() {
+            if let Some(offer) = offer {
+                Self::validate_offer(offer, i, Amount::from_sat(highest[i]))?;
+            }
+        }
         Ok(())
     }
 
@@ -621,6 +634,33 @@ mod tests {
         offer.max_size = highest[1] - 1;
         let err = Taker::validate_offer(&offer, 1, Amount::from_sat(highest[1])).unwrap_err();
         assert!(format!("{err:?}").contains("max_size"), "{:?}", err);
+    }
+
+    #[test]
+    fn route_max_size_check_uses_each_makers_hop_amount() {
+        let hops = [terms(1000, 2.5, 0.005, 95), terms(250, 0.75, 0.001, 20)];
+        let gross = solve_route_gross_sats(&hops, 442 * 3, 500_000).unwrap();
+        let highest = route_hop_amounts(&hops, 442, gross);
+        assert!(highest[1] < gross);
+
+        let mut first = crate::taker::offers::tests::dummy_offer("maker0");
+        first.max_size = gross;
+        let mut second = crate::taker::offers::tests::dummy_offer("maker1");
+
+        // Capped at exactly its hop amount (below the gross): accepted.
+        second.max_size = highest[1];
+        assert!(Taker::validate_hop_max_sizes([Some(&first), Some(&second)], &highest).is_ok());
+
+        // One sat under: refused, naming the downstream maker.
+        second.max_size = highest[1] - 1;
+        let err =
+            Taker::validate_hop_max_sizes([Some(&first), Some(&second)], &highest).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("max_size") && msg.contains("maker 1"),
+            "{}",
+            msg
+        );
     }
 
     #[test]

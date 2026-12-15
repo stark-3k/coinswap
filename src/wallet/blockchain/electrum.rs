@@ -116,6 +116,9 @@ const GET_HISTORY: &str = "blockchain.scripthash.get_history";
 const SUBSCRIBE: &str = "blockchain.scripthash.subscribe";
 const HEADERS_SUBSCRIBE: &str = "blockchain.headers.subscribe";
 const BLOCK_HEADER: &str = "blockchain.block.header";
+/// Confirmations up to which a coinbase output is still immature: Core spends it
+/// from the 101st.
+const COINBASE_MATURITY: u32 = 100;
 const LIST_UNSPENT: &str = "blockchain.scripthash.listunspent";
 const BROADCAST: &str = "blockchain.transaction.broadcast";
 const ESTIMATE_FEE: &str = "blockchain.estimatefee";
@@ -1815,6 +1818,23 @@ impl Blockchain for Electrum {
                 });
             }
         }
+
+        // The server does not say which outputs are coinbase. Core leaves an
+        // immature one out of `listunspent`, so a spend can't pick it early.
+        // A coinbase is never in the mempool, so unconfirmed outputs are skipped.
+        let young: Vec<Txid> = out
+            .iter()
+            .filter(|u| (1..=COINBASE_MATURITY).contains(&u.confirmations))
+            .map(|u| u.txid)
+            .collect();
+        if !young.is_empty() {
+            self.prefetch_transactions(&young)?;
+            let cache = self.cache();
+            out.retain(|u| {
+                u.confirmations > COINBASE_MATURITY
+                    || !cache.txs.get(&u.txid).is_some_and(|tx| tx.is_coinbase())
+            });
+        }
         Ok(out)
     }
 
@@ -2819,6 +2839,53 @@ pub(crate) mod tests {
             );
             assert_eq!(backend.reconnect_count(), 0, "{}", expected);
         }
+    }
+
+    /// Core leaves an immature coinbase out of `listunspent`; the server doesn't say which are.
+    #[test]
+    fn list_unspent_leaves_out_an_immature_coinbase() {
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let coinbase =
+            bitcoin::constants::genesis_block(bitcoin::Network::Regtest).txdata[0].clone();
+        let plain = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(1_000),
+                script_pubkey: script.clone(),
+            }],
+        };
+        let txs = [coinbase, plain.clone()];
+        let coins: Vec<Value> = txs
+            .iter()
+            .map(|tx| json!({ "height": 1, "tx_hash": tx.compute_txid(), "tx_pos": 0, "value": 1_000 }))
+            .collect();
+        let server = mock_electrum(move |method, params| match method {
+            "blockchain.scripthash.subscribe" => Ok(json!("aa".repeat(32))),
+            "blockchain.scripthash.listunspent" => Ok(json!(coins)),
+            "blockchain.transaction.get" => {
+                let txid = params[0].as_str().unwrap_or_default();
+                txs.iter()
+                    .find(|tx| tx.compute_txid().to_string() == txid)
+                    .map(|tx| json!(serialize_hex(tx)))
+                    .ok_or_else(|| json!({ "code": -5, "message": "missing transaction" }))
+            }
+            method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
+        });
+        let backend = Electrum::new(&ElectrumConfig {
+            url: server.url.clone(),
+            max_retries: 1,
+            ..Default::default()
+        })
+        .expect("connect to mock electrum");
+        backend.watch_script(&script, None);
+        let unspent = backend.list_unspent(None, None).unwrap();
+        assert_eq!(unspent.len(), 1);
+        assert_eq!(unspent[0].txid, plain.compute_txid());
     }
 
     /// A script whose last mempool transaction is evicted gets a `null` status,

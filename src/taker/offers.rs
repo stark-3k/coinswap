@@ -1162,7 +1162,16 @@ impl OfferSyncService {
             return Ok(Some(banned));
         }
 
-        let network = self.network()?;
+        let network = match self.network() {
+            Ok(network) => network,
+            Err(e) => {
+                // Mirror the periodic path, so a maker near the stale limit is
+                // not pruned for a poll the backend could not run.
+                let cause = TakerError::General(format!("{e:?}"));
+                self.defer_polls(std::slice::from_ref(&address), cause, now)?;
+                return Err(e);
+            }
+        };
         Ok(Self::fetch_and_record_one(
             address,
             self.socks_port,
@@ -4438,6 +4447,25 @@ pub(crate) mod tests {
             assert_eq!(book.prune_stale_makers(now + 3_600), 0);
             assert_eq!(book.makers[0].address, address);
         }
+    }
+
+    /// A manual poll the backend cannot serve fails, but schedules the same
+    /// non-penalizing retry as a sync does.
+    #[test]
+    fn a_manual_poll_the_backend_cannot_serve_keeps_its_poll_due() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let (service, address, now) = sync_of_a_nearly_stale_maker(&path);
+
+        assert!(service.poll_one(address.clone()).is_err());
+
+        let mut book = service.offerbook.snapshot().unwrap();
+        assert!(book.makers[0].backend_retry_pending);
+        assert!(book.makers[0]
+            .next_offer_check_ts
+            .is_some_and(|ts| ts > now));
+        assert_eq!(book.prune_stale_makers(now + 3_600), 0);
+        assert_eq!(book.makers[0].address, address);
     }
 
     /// Failing to save those retries does not fail the sync: it still

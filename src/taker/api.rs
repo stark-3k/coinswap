@@ -3207,9 +3207,17 @@ impl Transports {
             hello_timeout,
             hello_by,
         )?;
-        let bound = identity.is_none_or(|key| stream.authenticate(key).is_ok());
-        if stream.is_encrypted() && bound {
-            self.offerbook.learn_transport(address, &features)?;
+        if let Some(key) = identity {
+            stream.authenticate(key)?;
+        }
+        // Without a known key only an onion address vouches for the maker; a
+        // clearnet Hello is unauthenticated and must not pin it.
+        if stream.is_encrypted() && (identity.is_some() || address.ends_with(".onion")) {
+            // The pin is already in memory, so a failed save must not drop a
+            // session that has handshaken.
+            if let Err(e) = self.offerbook.learn_transport(address, &features) {
+                log::warn!("Failed to persist the BIP324 pin for {address}: {e:?}");
+            }
         }
         require_listed(needed, &features)?;
         Ok((stream, features))
@@ -3342,6 +3350,9 @@ pub(crate) fn open_maker_session(
                     && transport()? == Transport::Probe =>
             {
                 log::info!("Maker closed the BIP324 handshake; retrying in plaintext");
+                if Instant::now() >= deadline {
+                    return Err(NetError::from(Bip324Error::ReadDeadlineExpired).into());
+                }
                 let socket = connect()?;
                 PeerStream::Plaintext(PlaintextStream::new(socket)?)
             }
@@ -4794,6 +4805,14 @@ mod tests {
         )
     }
 
+    /// The offer key of the test makers that sign their session.
+    fn test_maker_key() -> (bitcoin::secp256k1::SecretKey, PublicKey) {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[3; 32]).unwrap();
+        let public = PublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &key));
+        (key, public)
+    }
+
     /// A maker that answers its first connection over BIP324, listing it, and
     /// every later one the way an on-path peer would downgrade it: it breaks
     /// the handshake and answers a plaintext Hello that drops BIP324. Counts
@@ -4823,7 +4842,10 @@ mod tests {
             let _: TakerToMakerMessage = server.read_message().unwrap();
             let reply = MakerToTakerMessage::Hello(Hello {
                 features: supported().into_iter().map(String::from).collect(),
-                ..Default::default()
+                session_id_sig: Some(crate::bip324_stream::sign_session_id(
+                    server.session_id(),
+                    &test_maker_key().0,
+                )),
             });
             server.send_message(&reply).unwrap();
             for socket in incoming {
@@ -4851,11 +4873,12 @@ mod tests {
             Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
         let (address, later) = downgraded_after_first_contact();
         let needed = ["taproot".to_string()];
+        let (_, identity) = test_maker_key();
         let greet = |transports: &Transports| {
             transports.greet(
                 test_dial(),
                 &address,
-                None,
+                Some(&identity),
                 &needed,
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -4875,8 +4898,9 @@ mod tests {
     }
 
     /// A maker that serves one connection over BIP324 and answers its Hello
-    /// listing `features`, without a session signature.
-    fn bip324_maker(features: &[&str]) -> (String, thread::JoinHandle<()>) {
+    /// listing `features`, signing the session with [`test_maker_key`] if
+    /// `signed`.
+    fn bip324_maker(features: &[&str], signed: bool) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let features: Vec<String> = features.iter().map(|f| f.to_string()).collect();
@@ -4890,9 +4914,12 @@ mod tests {
             )
             .unwrap();
             let _: TakerToMakerMessage = server.read_message().unwrap();
+            let session_id_sig = signed.then(|| {
+                crate::bip324_stream::sign_session_id(server.session_id(), &test_maker_key().0)
+            });
             let reply = MakerToTakerMessage::Hello(Hello {
                 features,
-                ..Default::default()
+                session_id_sig,
             });
             server.send_message(&reply).unwrap();
         });
@@ -4911,12 +4938,13 @@ mod tests {
     #[test]
     fn a_hello_refused_for_a_missing_feature_still_records_bip324() {
         let (_dir, transports) = temp_transports();
-        let (address, maker) = bip324_maker(&["legacy", BIP324]);
+        let (address, maker) = bip324_maker(&["legacy", BIP324], true);
+        let (_, identity) = test_maker_key();
         let error = transports
             .greet(
                 test_dial(),
                 &address,
-                None,
+                Some(&identity),
                 &["taproot".to_string()],
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -4937,15 +4965,37 @@ mod tests {
     #[test]
     fn a_bip324_hello_from_an_unproven_peer_records_nothing() {
         let (_dir, transports) = temp_transports();
-        let secp = bitcoin::secp256k1::Secp256k1::new();
-        let key = bitcoin::secp256k1::SecretKey::from_slice(&[3; 32]).unwrap();
-        let identity = PublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &key));
-        let (address, maker) = bip324_maker(&["taproot", BIP324]);
+        let (_, identity) = test_maker_key();
+        let (address, maker) = bip324_maker(&["taproot", BIP324], false);
+        let result = transports.greet(
+            test_dial(),
+            &address,
+            Some(&identity),
+            &[],
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        maker.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(TakerError::Net(NetError::Bip324Error(
+                Bip324Error::MissingSessionIdSig
+            )))
+        ));
+        assert_eq!(transports.of(&address).unwrap(), Transport::Probe);
+    }
+
+    /// A clearnet maker with no known key is not vouched for by its address,
+    /// so its unauthenticated Hello records nothing.
+    #[test]
+    fn a_clearnet_bip324_hello_without_a_known_key_records_nothing() {
+        let (_dir, transports) = temp_transports();
+        let (address, maker) = bip324_maker(&["taproot", BIP324], false);
         let (stream, _) = transports
             .greet(
                 test_dial(),
                 &address,
-                Some(&identity),
+                None,
                 &[],
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -4953,7 +5003,6 @@ mod tests {
             .unwrap();
         maker.join().unwrap();
         assert!(stream.is_encrypted());
-        assert!(stream.authenticate(&identity).is_err());
         assert_eq!(transports.of(&address).unwrap(), Transport::Probe);
     }
 

@@ -2142,57 +2142,66 @@ fn watchdog_resolve_swap_out(
             spending_tx: Some(tx),
             ..
         }) if swap.htlc.extract_preimage(tx).is_some() => answer,
-        // The watcher holds our recorded refund, and it is mined: no claim can
-        // confirm against it, so the lookup could only return this refund,
-        // and on Core it reads every block since funding to do so. Unmined,
-        // or if the check fails, the lookup still runs to find a rival claim.
-        Ok(WatcherEvent::UtxoSpent {
-            spending_tx: Some(tx),
-            ..
-        }) if is_our_refund(swap, tx)
-            && matches!(maker.tx_confirmations(&tx.compute_txid()), Ok(Some(_))) =>
-        {
-            answer
-        }
         _ => {
             warn_swap_out_claim_deadline(maker, swap_id, swap);
-            let spk = swap
-                .htlc
-                .script_pubkey()
-                .map_err(|_| MakerError::General("htlc script build failed"))?;
-            let spend = maker
-                .backend
-                .connect()
-                .and_then(|chain| chain.spending_transaction(&outpoint, &spk, None))
-                .map_err(|e| {
-                    log::warn!(
-                        "Swap-out {swap_id}: direct preimage recovery failed: {e:?}; \
+            // A refund of ours that is mined rules out any claim, whatever the
+            // watcher holds: the lookup could only return that refund, and on
+            // Core it reads every block since funding to do so. Unmined, or if
+            // the check fails, the lookup still runs to find a rival claim.
+            let watched = match &answer {
+                Ok(WatcherEvent::UtxoSpent { spending_tx, .. }) => spending_tx.as_ref(),
+                _ => None,
+            };
+            if let Some(refund) = mined_refund(maker, swap, watched) {
+                Ok(WatcherEvent::UtxoSpent {
+                    outpoint,
+                    spending_tx: Some(refund),
+                })
+            } else if matches!(maker.htlc_output_confirmations(&outpoint), Ok(Some(_))) {
+                // The wallet's own connection reports the output unspent,
+                // mempool included, so there is no spend to look up. This
+                // is the normal state of a watched HTLC, and the lookup
+                // below opens a new backend connection each time.
+                answer
+            } else {
+                let spk = swap
+                    .htlc
+                    .script_pubkey()
+                    .map_err(|_| MakerError::General("htlc script build failed"))?;
+                let spend = maker
+                    .backend
+                    .connect()
+                    .and_then(|chain| chain.spending_transaction(&outpoint, &spk, None))
+                    .map_err(|e| {
+                        log::warn!(
+                            "Swap-out {swap_id}: direct preimage recovery failed: {e:?}; \
                         retrying before the held Lightning payment expires"
-                    );
-                    MakerError::Wallet(e)
-                });
-            match spend {
-                Ok(Some(tx)) => {
-                    if !tx
-                        .input
-                        .iter()
-                        .any(|input| input.previous_output == outpoint)
-                    {
-                        return Err(MakerError::General(
-                            "lookup returned a different HTLC spend",
-                        ));
+                        );
+                        MakerError::Wallet(e)
+                    });
+                match spend {
+                    Ok(Some(tx)) => {
+                        if !tx
+                            .input
+                            .iter()
+                            .any(|input| input.previous_output == outpoint)
+                        {
+                            return Err(MakerError::General(
+                                "lookup returned a different HTLC spend",
+                            ));
+                        }
+                        Ok(WatcherEvent::UtxoSpent {
+                            outpoint,
+                            spending_tx: Some(tx),
+                        })
                     }
-                    Ok(WatcherEvent::UtxoSpent {
-                        outpoint,
-                        spending_tx: Some(tx),
-                    })
+                    Ok(None) => answer,
+                    // A failed lookup says nothing about the HTLC, so fall back
+                    // to the watcher's answer and look again next pass. A refund
+                    // still needs the chain to show the exact outpoint unspent,
+                    // and closing still needs our refund final on the chain.
+                    Err(_) => answer,
                 }
-                Ok(None) => answer,
-                // A failed lookup says nothing about the HTLC, so fall back
-                // to the watcher's answer and look again next pass. A refund
-                // still needs the chain to show the exact outpoint unspent,
-                // and closing still needs our refund final on the chain.
-                Err(_) => answer,
             }
         }
     };
@@ -2619,6 +2628,26 @@ fn refund_market_feerate(maker: &Arc<MakerServer>, priority: FeePriority) -> Opt
             None
         }
     }
+}
+
+/// A refund of ours that is mined, if any: the transaction the watcher
+/// reports when it is one of ours, else fetched from the backend. A failed
+/// read counts as not mined.
+fn mined_refund(
+    maker: &Arc<MakerServer>,
+    swap: &LnMakerSwap,
+    watched: Option<&bitcoin::Transaction>,
+) -> Option<bitcoin::Transaction> {
+    for txid in swap.refund_txids() {
+        if !matches!(maker.tx_confirmations(&txid), Ok(Some(_))) {
+            continue;
+        }
+        if let Some(tx) = watched.filter(|tx| tx.compute_txid() == txid) {
+            return Some(tx.clone());
+        }
+        return maker.get_raw_transaction(&txid).ok();
+    }
+    None
 }
 
 /// Warn before a potentially slow lookup. This is observational only: neither

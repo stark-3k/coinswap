@@ -3802,14 +3802,34 @@ impl Taker {
             .map(|utxo| utxo.amount.to_sat())
             .collect();
 
-        // New regular UTXOs created (present now, absent initially)
+        // Transactions this swap created for the wallet: its funding change and
+        // the spends that recovery resolved. A new UTXO from any other
+        // transaction, such as a deposit received mid-swap, is not ours and
+        // would otherwise be counted as change, lowering the reported fee.
+        let swap_txids: HashSet<bitcoin::Txid> = swap
+            .outgoing_swapcoins
+            .iter()
+            .filter_map(|swapcoin| match swapcoin.protocol {
+                ProtocolVersion::Legacy => swapcoin.funding_tx.as_ref(),
+                ProtocolVersion::Taproot => Some(&swapcoin.contract_tx),
+            })
+            .map(|funding_tx| funding_tx.compute_txid())
+            .chain(
+                swept
+                    .into_iter()
+                    .flat_map(|outcome| outcome.resolved.iter())
+                    .map(|(_, spending_txid)| *spending_txid),
+            )
+            .collect();
+
+        // New regular UTXOs created by this swap (present now, absent initially)
         let output_regular_utxos: Vec<&(ListUnspentResultEntry, _)> = all_regular_utxo
             .iter()
             .filter(|(utxo, _)| {
                 !initial_outpoints.contains(&OutPoint {
                     txid: utxo.txid,
                     vout: utxo.vout,
-                })
+                }) && swap_txids.contains(&utxo.txid)
             })
             .collect();
 

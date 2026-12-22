@@ -1784,15 +1784,34 @@ fn settle_swap_out_from_spend<M: Maker>(
     if preimage.payment_hash() != swap.payment_hash {
         return Err(MakerError::General("revealed preimage does not match"));
     }
-    ctx.ln.claim_held_payment(&preimage).map_err(|e| {
-        log::warn!("lightning: claim_held_payment failed: {e:?}");
-        MakerError::General("claim held payment failed")
-    })?;
-    log::info!(
-        "[{}] Swap-out {} settled from on-chain preimage",
-        maker.network_port(),
-        swap_id
-    );
+    match ctx.ln.claim_held_payment(&preimage) {
+        Ok(()) => log::info!(
+            "[{}] Swap-out {} settled from on-chain preimage",
+            maker.network_port(),
+            swap_id
+        ),
+        Err(e) => {
+            log::warn!("lightning: claim_held_payment failed: {e:?}");
+            // Past its deadline the node has failed the held payment back,
+            // so no later attempt can succeed. Keeping the record would
+            // retry the claim, and on Core re-read every block since
+            // funding, on each pass for ever.
+            let expired = match (swap.claim_deadline, maker.get_current_height()) {
+                (Some(deadline), Ok(tip)) => tip > deadline,
+                _ => false,
+            };
+            if !expired {
+                return Err(MakerError::General("claim held payment failed"));
+            }
+            log::error!(
+                "[{}] Swap-out {} lost: the taker claimed on-chain but the held payment \
+                can no longer be claimed (deadline {:?} passed); dropping the swap",
+                maker.network_port(),
+                swap_id,
+                swap.claim_deadline
+            );
+        }
+    }
     if let (Some((outpoint, _)), Ok(spk)) = (swap.funding, swap.htlc.script_pubkey()) {
         maker.unwatch_outpoint(outpoint, spk);
     }
@@ -2838,6 +2857,63 @@ mod tests {
     use super::*;
     use crate::maker::api::tests::compat_test_maker;
     use bitcoin::ScriptBuf;
+
+    /// A claim the node refuses is retried while the held payment can still
+    /// be claimed, and the swap is dropped once the tip passes its deadline.
+    #[test]
+    fn unclaimable_swap_out_is_dropped_only_after_its_deadline() {
+        use crate::{
+            lightning::MockLightningBackend,
+            wallet::{blockchain::BackendConnector, BackendConfig, CoreRpcConfig},
+            watch_tower::watcher::tests::mock_core_rpc,
+        };
+        use serde_json::json;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), vec![]);
+        let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let preimage = swap.preimage.unwrap();
+        let (outpoint, value) = swap.funding.unwrap();
+        let claim = swap
+            .htlc
+            .create_hashlock_spend(outpoint, value, &swap.privkey, &preimage, ScriptBuf::new())
+            .unwrap();
+        let (url, _) = mock_core_rpc(|method, _| match method {
+            "getblockcount" => Ok(json!(1_000)),
+            other => panic!("unexpected RPC {}", other),
+        });
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        let config = CoreRpcConfig {
+            url,
+            ..Default::default()
+        };
+        inner.wallet.write().unwrap().blockchain =
+            crate::wallet::AnyBlockchain::CoreRPC(crate::wallet::CoreRPC::new(&config).unwrap());
+        inner.backend = BackendConnector::new(
+            BackendConfig::CoreRpc(config),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        // No hold invoice: the node refuses every claim.
+        let ln = Arc::new(MockLightningBackend::new());
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln.clone()),
+        };
+        let id = swap.payment_hash.to_string();
+
+        for (deadline, dropped) in [(Some(1_000), false), (None, false), (Some(999), true)] {
+            swap.claim_deadline = deadline;
+            maker.store_ln_swap(&id, swap.clone()).unwrap();
+            let result = settle_swap_out_from_spend(&maker, &ctx, &id, &swap, &claim);
+            assert_eq!(result.is_ok(), dropped, "deadline {deadline:?}: {result:?}");
+            assert_eq!(
+                maker.get_ln_swap(&id).unwrap().is_none(),
+                dropped,
+                "deadline {deadline:?}"
+            );
+        }
+        maker.watch_service.shutdown();
+    }
 
     /// Exercise the real watchdog and Core lookup with a watcher that never
     /// learns the spend. A missing transaction or RPC error must keep the

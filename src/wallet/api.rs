@@ -3218,6 +3218,9 @@ impl Wallet {
                 let mut utxo = utxo;
                 utxo.amount = cached_utxo.amount;
                 utxo.script_pub_key = cached_utxo.script_pub_key.clone();
+                // The descriptor feeds `find_hd_next_index` and was checked
+                // against the script when the coin was first cached.
+                utxo.descriptor = cached_utxo.descriptor.clone();
                 *cached_utxo = utxo;
                 continue;
             }
@@ -5363,6 +5366,7 @@ mod utxo_corroboration_tests {
         let mut refreshed = original;
         refreshed.amount = Amount::from_sat(2_000);
         refreshed.script_pub_key = ScriptBuf::from_bytes(vec![0x52]);
+        refreshed.descriptor = Some("wpkh([abcd1234/84h/1h/0h/0/99]02aa)#xxxx".into());
         refreshed.confirmations = 6;
 
         wallet.update_utxo_cache(vec![refreshed]).unwrap();
@@ -5370,6 +5374,7 @@ mod utxo_corroboration_tests {
         let (cached, _) = &wallet.store.utxo_cache[&outpoint];
         assert_eq!(cached.amount, amount);
         assert_eq!(cached.script_pub_key, script);
+        assert_eq!(cached.descriptor, None);
         assert_eq!(cached.confirmations, 6);
     }
 }
